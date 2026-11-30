@@ -4248,21 +4248,34 @@ const getNewCustomers = async (req, res) => {
             lng = parseFloat(data.lng);
           }
 
-          // Creation time parsing
+          // Creation time parsing with broad compatibility
           let createdAtMs = null;
           let createdAtIso = null;
-          if (typeof data.createdAt === "number") {
-            createdAtMs = data.createdAt;
-            createdAtIso = new Date(data.createdAt).toISOString();
-          } else if (data.createdAt && typeof data.createdAt.toDate === "function") {
-            const d = data.createdAt.toDate();
+          const rawCreated =
+            data.createdAt ??
+            data.created_at ??
+            data.timestamp ??
+            data.registeredAt ??
+            data.registered_at ??
+            data.time ??
+            data.date ??
+            data.consent_timestamp ??
+            data.updatedAt;
+
+          if (typeof rawCreated === "number") {
+            createdAtMs = rawCreated < 1e12 ? rawCreated * 1000 : rawCreated;
+            createdAtIso = new Date(createdAtMs).toISOString();
+          } else if (rawCreated && typeof rawCreated.toDate === "function") {
+            const d = rawCreated.toDate();
             createdAtMs = d.getTime();
             createdAtIso = d.toISOString();
-          } else if (data.createdAt?._seconds) {
-            createdAtMs = data.createdAt._seconds * 1000;
+          } else if (rawCreated?._seconds || rawCreated?.seconds) {
+            const sec = rawCreated._seconds ?? rawCreated.seconds;
+            const nano = rawCreated._nanoseconds ?? rawCreated.nanoseconds ?? 0;
+            createdAtMs = sec * 1000 + Math.floor(nano / 1e6);
             createdAtIso = new Date(createdAtMs).toISOString();
-          } else if (typeof data.createdAt === "string") {
-            const d = new Date(data.createdAt);
+          } else if (typeof rawCreated === "string") {
+            const d = new Date(rawCreated);
             if (!isNaN(d.getTime())) {
               createdAtMs = d.getTime();
               createdAtIso = d.toISOString();
@@ -4510,14 +4523,83 @@ const deleteNewCustomer = async (req, res) => {
 
     const collectionsToCheck = ["New Customer", "new customer", "new cutomer"];
     let deleted = false;
+    let targetData = null;
 
+    // 1. Locate and delete the primary registration record
     for (const colName of collectionsToCheck) {
       const ref = db.collection(colName).doc(id);
       const snap = await ref.get();
       if (snap.exists) {
+        targetData = snap.data() || {};
         await ref.delete();
         deleted = true;
         break;
+      }
+    }
+
+    // 2. Permanently delete all duplicate / day records of this same customer
+    if (targetData) {
+      const cleanPhone = targetData.phone
+        ? String(targetData.phone).replace(/\D/g, "").slice(-10)
+        : "";
+      const targetName = (targetData.name || "").trim().toLowerCase();
+
+      for (const colName of collectionsToCheck) {
+        try {
+          const allSnap = await db.collection(colName).get();
+          for (const d of allSnap.docs) {
+            if (d.id === id) continue;
+            const dData = d.data() || {};
+            const dPhone = dData.phone
+              ? String(dData.phone).replace(/\D/g, "").slice(-10)
+              : "";
+            const dName = (dData.name || "").trim().toLowerCase();
+
+            const isSamePhone = cleanPhone && dPhone && cleanPhone === dPhone;
+            const isSameName = targetName && dName && targetName === dName && !cleanPhone && !dPhone;
+
+            if (isSamePhone || isSameName) {
+              await d.ref.delete().catch(() => {});
+            }
+          }
+        } catch (e) {
+          console.warn("Cleanup duplicate registration error:", e.message);
+        }
+      }
+
+      // 3. If converted or present in active customers collection, delete permanently from customers
+      const convertedId = targetData.convertedCustomerId;
+      if (convertedId) {
+        await db.collection("customers").doc(convertedId).delete().catch(() => {});
+        await db.collection("customer").doc(convertedId).delete().catch(() => {});
+      }
+      if (cleanPhone && cleanPhone.length >= 7) {
+        try {
+          const custSnap = await db.collection("customers").get();
+          for (const cd of custSnap.docs) {
+            const cdPhone = String(cd.data()?.phone || "").replace(/\D/g, "").slice(-10);
+            if (cdPhone === cleanPhone) {
+              await cd.ref.delete().catch(() => {});
+            }
+          }
+        } catch {}
+      }
+
+      // Invalidate customer caches
+      await invalidateCustomerInfoCache();
+      await invalidateActiveCountCache();
+      cache.del("routes:priorities");
+    }
+
+    if (!deleted) {
+      // Also check if id exists directly in customers collection
+      const custRef = db.collection("customers").doc(id);
+      const custSnap = await custRef.get();
+      if (custSnap.exists) {
+        await custRef.delete();
+        deleted = true;
+        await invalidateCustomerInfoCache();
+        await invalidateActiveCountCache();
       }
     }
 
@@ -4527,7 +4609,7 @@ const deleteNewCustomer = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: "Registration deleted successfully",
+      message: "Customer permanently deleted successfully",
       id,
     });
   } catch (err) {

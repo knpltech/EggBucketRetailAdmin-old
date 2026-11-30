@@ -657,9 +657,20 @@ export default function NewCustomers() {
         { headers: getAuthHeader() }
       );
       if (res.data?.success) {
-        showToast("Registration deleted successfully");
+        showToast("Customer permanently deleted successfully");
+        const targetCleanPhone = deleteConfirmCustomer.phone
+          ? String(deleteConfirmCustomer.phone).replace(/\D/g, "").slice(-10)
+          : "";
+        const targetName = (deleteConfirmCustomer.name || "").trim().toLowerCase();
+
         setCustomers((prev) =>
-          prev.filter((c) => c.id !== deleteConfirmCustomer.id)
+          prev.filter((c) => {
+            if (c.id === deleteConfirmCustomer.id) return false;
+            const cClean = c.phone ? String(c.phone).replace(/\D/g, "").slice(-10) : "";
+            if (targetCleanPhone && cClean && targetCleanPhone === cClean) return false;
+            if (!targetCleanPhone && targetName && (c.name || "").trim().toLowerCase() === targetName) return false;
+            return true;
+          })
         );
         if (selectedCustomer?.id === deleteConfirmCustomer.id) {
           setSelectedCustomer(null);
@@ -744,14 +755,65 @@ export default function NewCustomers() {
     setEditStatus(customer.status || "PENDING");
   };
 
-  // Filtered customers calculation
-  const filteredCustomers = useMemo(() => {
-    const list = customers.filter((item) => {
-      // 0. Exclude front-end dismissed rows (no changes to database)
-      if (dismissedSalesIds.has(item.id)) {
-        return false;
+  // Base unique sales registrations (1 per customer per day, excluding dismissed)
+  const uniqueSalesCustomers = useMemo(() => {
+    const seenMap = new Set();
+    const deduplicated = [];
+    for (const item of customers) {
+      if (dismissedSalesIds.has(item.id)) continue;
+      const cleanPhone = item.phone ? String(item.phone).replace(/\D/g, "").slice(-10) : "";
+      const cleanName = (item.name || "").trim().toLowerCase();
+      const customerKey = cleanPhone.length >= 7 ? `phone:${cleanPhone}` : (cleanName ? `name:${cleanName}` : `id:${item.id}`);
+
+      let dayKey = "unknown";
+      const rawDate = item.createdAt || item.created_at || item.timestamp || item.updatedAt;
+      if (rawDate) {
+        try {
+          const parts = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Asia/Kolkata",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+          }).formatToParts(new Date(rawDate));
+          const y = parts.find((p) => p.type === "year")?.value;
+          const m = parts.find((p) => p.type === "month")?.value;
+          const d = parts.find((p) => p.type === "day")?.value;
+          if (y && m && d) dayKey = `${y}-${m}-${d}`;
+        } catch {
+          dayKey = new Date(rawDate).toISOString().slice(0, 10);
+        }
       }
 
+      const dedupeKey = `${customerKey}_${dayKey}`;
+      if (!seenMap.has(dedupeKey)) {
+        seenMap.add(dedupeKey);
+        deduplicated.push(item);
+      }
+    }
+    return deduplicated;
+  }, [customers, dismissedSalesIds]);
+
+  // Derived Summary that is 100% consistent with unique registrations
+  const salesSummary = useMemo(() => {
+    const total = uniqueSalesCustomers.length;
+    const pending = uniqueSalesCustomers.filter((c) => c.status === "PENDING").length;
+    const approved = uniqueSalesCustomers.filter((c) => c.status === "APPROVED").length;
+    const rejected = uniqueSalesCustomers.filter((c) => c.status === "REJECTED").length;
+    const contacted = uniqueSalesCustomers.filter((c) => c.status === "CONTACTED").length;
+    const consentGiven = uniqueSalesCustomers.filter((c) => c.consent_given).length;
+    return {
+      total,
+      pending,
+      approved,
+      rejected,
+      contacted,
+      consentGiven,
+    };
+  }, [uniqueSalesCustomers]);
+
+  // Filtered customers calculation (filtered from uniqueSalesCustomers)
+  const filteredCustomers = useMemo(() => {
+    return uniqueSalesCustomers.filter((item) => {
       // 1. Status Filter
       if (statusFilter !== "ALL" && item.status !== statusFilter) {
         return false;
@@ -763,8 +825,9 @@ export default function NewCustomers() {
 
       // 3. Date Filter
       if (fromDate || toDate) {
-        if (!item.createdAt) return false;
-        const itemDate = new Date(item.createdAt);
+        const rawDate = item.createdAt || item.created_at || item.timestamp || item.updatedAt;
+        if (!rawDate) return false;
+        const itemDate = new Date(rawDate);
         if (fromDate) {
           const from = new Date(fromDate);
           from.setHours(0, 0, 0, 0);
@@ -792,42 +855,7 @@ export default function NewCustomers() {
 
       return true;
     });
-
-    // Deduplicate: ensure one day has only one record of a unique customer
-    const seenMap = new Set();
-    const deduplicated = [];
-    for (const item of list) {
-      const cleanPhone = item.phone ? String(item.phone).replace(/\D/g, "").slice(-10) : "";
-      const cleanName = (item.name || "").trim().toLowerCase();
-      const customerKey = cleanPhone.length >= 7 ? `phone:${cleanPhone}` : (cleanName ? `name:${cleanName}` : `id:${item.id}`);
-
-      let dayKey = "unknown";
-      if (item.createdAt) {
-        try {
-          const parts = new Intl.DateTimeFormat("en-CA", {
-            timeZone: "Asia/Kolkata",
-            year: "numeric",
-            month: "2-digit",
-            day: "2-digit",
-          }).formatToParts(new Date(item.createdAt));
-          const y = parts.find((p) => p.type === "year")?.value;
-          const m = parts.find((p) => p.type === "month")?.value;
-          const d = parts.find((p) => p.type === "day")?.value;
-          if (y && m && d) dayKey = `${y}-${m}-${d}`;
-        } catch {
-          dayKey = new Date(item.createdAt).toISOString().slice(0, 10);
-        }
-      }
-
-      const dedupeKey = `${customerKey}_${dayKey}`;
-      if (!seenMap.has(dedupeKey)) {
-        seenMap.add(dedupeKey);
-        deduplicated.push(item);
-      }
-    }
-
-    return deduplicated;
-  }, [customers, dismissedSalesIds, statusFilter, consentFilter, fromDate, toDate, searchQuery]);
+  }, [uniqueSalesCustomers, statusFilter, consentFilter, fromDate, toDate, searchQuery]);
 
   // Export to Excel
   const exportToExcel = () => {
@@ -1346,7 +1374,7 @@ export default function NewCustomers() {
                   : "bg-gray-200 text-gray-700"
               }`}
             >
-              {filteredManualPriority.length + filteredCustomers.length}
+              {filteredManualPriority.length + uniqueSalesCustomers.length}
             </span>
           </button>
 
@@ -1398,7 +1426,7 @@ export default function NewCustomers() {
                   : "bg-gray-200 text-gray-700"
               }`}
             >
-              {filteredCustomers.length}
+              {uniqueSalesCustomers.length}
             </span>
           </button>
         </div>
@@ -1886,7 +1914,7 @@ export default function NewCustomers() {
                   Total Registrations
                 </p>
                 <p className="text-xl sm:text-2xl font-bold text-gray-900 mt-0.5">
-                  {summary.total}
+                  {salesSummary.total}
                 </p>
               </div>
             </div>
@@ -1909,9 +1937,9 @@ export default function NewCustomers() {
                 </p>
                 <div className="flex items-center gap-2 mt-0.5">
                   <span className="text-xl sm:text-2xl font-bold text-amber-900">
-                    {summary.pending}
+                    {salesSummary.pending}
                   </span>
-                  {summary.pending > 0 && (
+                  {salesSummary.pending > 0 && (
                     <span className="w-2 h-2 rounded-full bg-amber-500 animate-ping" />
                   )}
                 </div>
@@ -1935,7 +1963,7 @@ export default function NewCustomers() {
                   Approved
                 </p>
                 <p className="text-xl sm:text-2xl font-bold text-emerald-900 mt-0.5">
-                  {summary.approved}
+                  {salesSummary.approved}
                 </p>
               </div>
             </div>
@@ -1958,11 +1986,11 @@ export default function NewCustomers() {
                 </p>
                 <div className="flex items-center gap-1.5 mt-0.5">
                   <span className="text-xl sm:text-2xl font-bold text-indigo-900">
-                    {summary.consentGiven}
+                    {salesSummary.consentGiven}
                   </span>
                   <span className="text-xs font-bold text-indigo-700 bg-indigo-100 px-1.5 py-0.5 rounded">
-                    {summary.total > 0
-                      ? `${Math.round((summary.consentGiven / summary.total) * 100)}%`
+                    {salesSummary.total > 0
+                      ? `${Math.round((salesSummary.consentGiven / salesSummary.total) * 100)}%`
                       : "100%"}
                   </span>
                 </div>
@@ -1979,11 +2007,11 @@ export default function NewCustomers() {
                   Status:
                 </span>
                 {[
-                  { key: "ALL", label: "All", count: customers.length },
-                  { key: "PENDING", label: "Pending", count: summary.pending },
-                  { key: "APPROVED", label: "Approved", count: summary.approved },
-                  { key: "CONTACTED", label: "Contacted", count: summary.contacted },
-                  { key: "REJECTED", label: "Rejected", count: summary.rejected },
+                  { key: "ALL", label: "All", count: salesSummary.total },
+                  { key: "PENDING", label: "Pending", count: salesSummary.pending },
+                  { key: "APPROVED", label: "Approved", count: salesSummary.approved },
+                  { key: "CONTACTED", label: "Contacted", count: salesSummary.contacted },
+                  { key: "REJECTED", label: "Rejected", count: salesSummary.rejected },
                 ].map((btn) => (
                   <button
                     key={btn.key}
@@ -2322,12 +2350,12 @@ export default function NewCustomers() {
                             <UserCheck className="w-4 h-4" />
                           </button>
 
-                          {/* Delete registration (removes from front end, no changes to data) */}
+                          {/* Permanently delete customer */}
                           <button
                             type="button"
-                            onClick={() => handleRemoveSalesRow(cust.id, cust.name || cust.shopName)}
+                            onClick={() => setDeleteConfirmCustomer(cust)}
                             className="p-1.5 text-gray-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
-                            title="Delete row (removes from this page, no changes to data)"
+                            title="Permanently Delete Customer"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
@@ -2344,7 +2372,7 @@ export default function NewCustomers() {
           <div className="px-4 py-3 bg-gray-50/70 border-t border-gray-200 text-xs font-medium text-gray-500 flex items-center justify-between">
             <span>
               Showing <strong className="text-gray-900">{filteredCustomers.length}</strong> of{" "}
-              <strong className="text-gray-900">{customers.length}</strong> total registrations
+              <strong className="text-gray-900">{uniqueSalesCustomers.length}</strong> total registrations
             </span>
             <span className="text-[11px] text-gray-400">
               Egg Bucket Retail Admin Sync
@@ -2489,6 +2517,14 @@ export default function NewCustomers() {
                     >
                       <UserCheck className="w-3.5 h-3.5" />
                       <span>Convert</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteConfirmCustomer(cust)}
+                      className="p-1.5 text-gray-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
+                      title="Permanently Delete Customer"
+                    >
+                      <Trash2 className="w-4 h-4" />
                     </button>
                   </div>
                 </div>
@@ -2763,12 +2799,12 @@ export default function NewCustomers() {
             <div className="p-4 bg-gray-100 border-t border-gray-200 flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
-                onClick={() => handleRemoveSalesRow(selectedCustomer.id, selectedCustomer.name || selectedCustomer.shopName)}
+                onClick={() => setDeleteConfirmCustomer(selectedCustomer)}
                 className="px-3.5 py-2 text-rose-600 hover:text-rose-700 hover:bg-rose-50 border border-rose-200 rounded-xl text-xs font-bold transition cursor-pointer flex items-center gap-1.5"
-                title="Remove row from view (no changes to data)"
+                title="Permanently Delete Customer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>Delete (Remove from View)</span>
+                <span>Permanently Delete</span>
               </button>
 
               <div className="flex items-center gap-2">
